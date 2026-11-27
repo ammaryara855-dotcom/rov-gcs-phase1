@@ -1,8 +1,9 @@
-from collections import defaultdict
-from dataclasses import dataclass, field
 import queue
 import time
-from typing import Any, Callable
+from collections import defaultdict
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import Any
 
 
 @dataclass

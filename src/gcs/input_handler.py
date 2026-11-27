@@ -21,7 +21,7 @@ def apply_deadzone(value: float, deadzone: float) -> float:
 
 
 class InputPoller(threading.Thread):
-    """Polls controller and keyboard inputs at a fixed rate in its own thread."""
+    """Paces 50 Hz input timing and processes pygame events on MainThread for macOS safety."""
 
     def __init__(self, config: ConfigManager, event_bus: EventBus) -> None:
         super().__init__(name="InputPollerThread", daemon=True)
@@ -30,6 +30,7 @@ class InputPoller(threading.Thread):
         self._stop_event = threading.Event()
         self._joysticks: dict[int, pygame.joystick.JoystickType] = {}
         self._initialized = False
+        self._state_lock = threading.Lock()
 
     def init_pygame_on_main_thread(self) -> None:
         """Must run on MainThread on macOS so Cocoa/AppKit does not abort."""
@@ -40,30 +41,41 @@ class InputPoller(threading.Thread):
         self._scan_existing_joysticks()
         self._initialized = True
 
+    def shutdown_pygame_on_main_thread(self) -> None:
+        """Cleanly shut down pygame subsystems on MainThread."""
+        if not self._initialized:
+            return
+        try:
+            pygame.joystick.quit()
+            pygame.quit()
+        finally:
+            self._initialized = False
+            logger.info("Pygame shut down cleanly on MainThread")
+
     def stop(self) -> None:
         self._stop_event.set()
 
     def run(self) -> None:
+        """Pace the 50 Hz loop without calling AppKit/Cocoa APIs off MainThread."""
+        logger.info("Input poller pacing thread started")
+        while not self._stop_event.is_set():
+            loop_start = time.monotonic()
+            rate_hz = max(1.0, self.config.get_poll_rate_hz())
+            period = 1.0 / rate_hz
+
+            sleep_for = period - (time.monotonic() - loop_start)
+            if sleep_for > 0:
+                time.sleep(sleep_for)
+            else:
+                logger.debug("Input loop overran period (%.4fs)", -sleep_for)
+
+        logger.info("Input poller pacing thread stopped")
+
+    def poll_on_main_thread(self) -> None:
+        """Pump pygame events on MainThread (safe for macOS AppKit)."""
         if not self._initialized:
-            self.init_pygame_on_main_thread()
-
-        try:
-            while not self._stop_event.is_set():
-                loop_start = time.monotonic()
-                rate_hz = max(1.0, self.config.get_poll_rate_hz())
-                period = 1.0 / rate_hz
-
-                self._poll_pygame_events()
-
-                sleep_for = period - (time.monotonic() - loop_start)
-                if sleep_for > 0:
-                    time.sleep(sleep_for)
-                else:
-                    logger.debug("Input loop overran period (%.4fs)", -sleep_for)
-        finally:
-            pygame.joystick.quit()
-            pygame.quit()
-            logger.info("Input poller stopped cleanly")
+            return
+        self._poll_pygame_events()
 
     def _scan_existing_joysticks(self) -> None:
         count = pygame.joystick.get_count()
@@ -76,7 +88,8 @@ class InputPoller(threading.Thread):
             joy.init()
             joy_id = joy.get_instance_id()
             name = joy.get_name()
-            self._joysticks[joy_id] = joy
+            with self._state_lock:
+                self._joysticks[joy_id] = joy
             logger.info("Controller connected: id=%s name='%s'", joy_id, name)
             self.config.apply_profile_for_device(name)
             self.event_bus.publish(
@@ -86,7 +99,8 @@ class InputPoller(threading.Thread):
             logger.warning("Failed to initialize joystick index %s: %s", index, exc)
 
     def _disconnect_joystick(self, instance_id: int) -> None:
-        joy = self._joysticks.pop(instance_id, None)
+        with self._state_lock:
+            joy = self._joysticks.pop(instance_id, None)
         name = joy.get_name() if joy else f"id={instance_id}"
         logger.warning("Controller disconnected: %s (id=%s)", name, instance_id)
         self.event_bus.publish(

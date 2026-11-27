@@ -1,7 +1,7 @@
 import json
 import logging
-from pathlib import Path
 import threading
+from pathlib import Path
 from typing import Any
 
 from gcs.events import Event, EventBus
